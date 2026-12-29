@@ -1,16 +1,17 @@
 /**
  * @name RussianHelper
  * @author You
- * @version 1.2.0
+ * @version 1.3.0
  * @source https://github.com/purgesmith50-droid/RussianHelper
  * @updateUrl https://raw.githubusercontent.com/purgesmith50-droid/RussianHelper/main/RussianHelper.plugin.js
- * @description Translates Russian messages inline, and lets you send messages in Russian — either auto-translated from English or typed in Latin letters and converted to Cyrillic.
+ * @description Translates Russian and Polish messages inline, and lets you send messages in Russian or Polish — auto-translated from English, or (for Russian) typed in Latin letters and converted to Cyrillic.
  */
 
 const DEFAULTS = {
   incoming: true,          // show translations under Russian messages
+  incomingPolish: true,    // show translations under Polish messages
   incomingTarget: "en",    // language to translate incoming Russian into
-  outgoingMode: "off",     // "off" | "translate" | "transliterate"
+  outgoingMode: "off",     // "off" | "translate" | "transliterate" | "polish"
   hotkey: true,            // Alt+R cycles outgoing mode
   autoUpdate: true         // check UPDATE_URL for new versions and install them
 };
@@ -24,14 +25,30 @@ const MIN_GAP_MS = 350;            // spacing between translation requests
 const RETRY_FAILED_AFTER_MS = 2 * 60 * 1000;
 const CACHE_LIMIT = 1500;
 
-const MODES = ["off", "translate", "transliterate"];
+const MODES = ["off", "translate", "transliterate", "polish"];
 const MODE_LABEL = {
   off: "Off (send as typed)",
   translate: "Translate my messages into Russian",
-  transliterate: "Latin → Cyrillic (privet → привет)"
+  transliterate: "Latin → Cyrillic (privet → привет)",
+  polish: "Translate my messages into Polish"
 };
+// Target language for each translating mode.
+const MODE_TARGET = { translate: "ru", polish: "pl" };
 
 const CYRILLIC = /[\u0400-\u04FF]/;
+// Polish is written in Latin letters, so it's spotted by its own letters or by
+// common words that aren't also English. Google then confirms the language.
+const POLISH_LETTERS = /[ąćęłńśźżĄĆĘŁŃŚŹŻ]/;
+const POLISH_WORDS = new Set(("nie jest się że jak czy ale już tylko dla mnie ciebie wiem może bardzo dzięki dziękuję " +
+  "cześć jestem jesteś będzie gdzie kiedy dlaczego teraz potem dobrze wszystko coś było był była mam masz " +
+  "ty mi mój moja twój tak też jeszcze tutaj tam więc bo żeby kto który która siema spoko dzień dobry dobre dobra wieczór proszę fajnie wiesz").split(" "));
+function looksPolish(text) {
+  if (CYRILLIC.test(text)) return false;
+  if (POLISH_LETTERS.test(text)) return true;
+  const words = text.toLowerCase().match(/\p{L}+/gu) || [];
+  const hits = new Set(words.filter(w => POLISH_WORDS.has(w)));
+  return hits.size >= 2 || (hits.size >= 1 && words.length <= 4);
+}
 // Things we never translate or transliterate: code, custom emoji, mentions, channels, links, :emoji:
 const PROTECT = /(```[\s\S]*?```|`[^`\n]*`|<a?:\w+:\d+>|<[@#][!&]?\d+>|<\/[\w: -]+>|<t:\d+(?::\w)?>|https?:\/\/\S+|:[\w+-]+:)/;
 
@@ -179,7 +196,7 @@ module.exports = class RussianHelper {
 
   async viaMyMemory(text, target, source) {
     // MyMemory needs an explicit source language and takes up to ~500 characters per request.
-    const src = source !== "auto" ? source : (CYRILLIC.test(text) ? "ru" : "en");
+    const src = source !== "auto" ? source : (CYRILLIC.test(text) ? "ru" : looksPolish(text) ? "pl" : "en");
     if (src === target) return { text, lang: src };
     const chunks = text.match(/[\s\S]{1,450}(?=\s|$)|[\s\S]{1,450}/g) || [text];
     const parts = [];
@@ -248,11 +265,11 @@ module.exports = class RussianHelper {
 
   /* ---------- outgoing ---------- */
 
-  // One-off prefixes override the current mode: ";ru " translate, ";tl " transliterate, ";en " send as typed.
+  // One-off prefixes override the current mode: ";ru " Russian, ";pl " Polish, ";tl " transliterate, ";en " send as typed.
   parseOutgoing(content) {
-    const m = content.match(/^;(ru|tl|en)\s+([\s\S]*)$/i);
+    const m = content.match(/^;(ru|pl|tl|en)\s+([\s\S]*)$/i);
     if (m) {
-      const mode = { ru: "translate", tl: "transliterate", en: "off" }[m[1].toLowerCase()];
+      const mode = { ru: "translate", pl: "polish", tl: "transliterate", en: "off" }[m[1].toLowerCase()];
       return { mode, body: m[2] };
     }
     return { mode: this.settings.outgoingMode, body: content };
@@ -260,7 +277,8 @@ module.exports = class RussianHelper {
 
   async transformOutgoing(mode, body) {
     if (mode === "transliterate") return this.mapTextParts(body, t => this.transliterate(t));
-    if (mode === "translate") return this.mapTextParts(body, async t => (await this.translate(t, "ru")).text || t);
+    const target = MODE_TARGET[mode];
+    if (target) return this.mapTextParts(body, async t => (await this.translate(t, target)).text || t);
     return body;
   }
 
@@ -313,7 +331,7 @@ module.exports = class RussianHelper {
   }
 
   scan() {
-    if (!this.settings.incoming) return;
+    if (!this.settings.incoming && !this.settings.incomingPolish) return;
     document.querySelectorAll('[id^="message-content-"]').forEach(el => this.processMessage(el));
   }
 
@@ -328,7 +346,9 @@ module.exports = class RussianHelper {
     const text = this.messageText(el);
     let box = el.nextElementSibling?.classList.contains("rh-translation") ? el.nextElementSibling : null;
 
-    if (!text || !CYRILLIC.test(text)) {
+    const wanted = text && ((this.settings.incoming && CYRILLIC.test(text)) ||
+      (this.settings.incomingPolish && looksPolish(text)));
+    if (!wanted) {
       box?.remove();
       return;
     }
@@ -350,6 +370,9 @@ module.exports = class RussianHelper {
       if (box.dataset.src !== text) return; // message changed meanwhile
       this.failedAt.delete(text);
       if (!res.text || res.lang === this.settings.incomingTarget) { box.remove(); return; }
+      // A Latin-script message we guessed was Polish but Google says isn't Russian or Polish: leave it alone.
+      if (!CYRILLIC.test(text) && res.lang && !["pl", "ru"].includes(res.lang)) { box.remove(); return; }
+      if (res.text.trim().toLowerCase() === text.trim().toLowerCase()) { box.remove(); return; }
       box.textContent = "";
       const label = document.createElement("span");
       label.className = "rh-label";
@@ -448,13 +471,22 @@ module.exports = class RussianHelper {
     };
     const selectStyle = "background: var(--background-secondary, #2b2d31); color: var(--text-normal); border: 1px solid var(--background-tertiary, #1e1f22); border-radius: 4px; padding: 4px 6px;";
 
+    const incomingPolish = document.createElement("input");
+    incomingPolish.type = "checkbox";
+    incomingPolish.checked = this.settings.incomingPolish;
+    incomingPolish.onchange = () => {
+      this.settings.incomingPolish = incomingPolish.checked; this.save();
+      document.querySelectorAll(".rh-translation").forEach(n => n.remove());
+      this.scan();
+    };
+
     const incoming = document.createElement("input");
     incoming.type = "checkbox";
     incoming.checked = this.settings.incoming;
     incoming.onchange = () => {
       this.settings.incoming = incoming.checked; this.save();
-      if (!incoming.checked) document.querySelectorAll(".rh-translation").forEach(n => n.remove());
-      else this.scan();
+      document.querySelectorAll(".rh-translation").forEach(n => n.remove());
+      this.scan();
     };
 
     const target = document.createElement("select");
@@ -489,9 +521,10 @@ module.exports = class RussianHelper {
 
     panel.append(
       row("Translate Russian messages I receive", incoming, "Shows a translation under any message with Cyrillic text."),
+      row("Translate Polish messages I receive", incomingPolish, "Shows a translation under messages that are in Polish."),
       row("Translate them into", target),
       row("When I send a message", mode,
-        "One-off prefixes work in any mode: <b>;ru</b> translate to Russian, <b>;tl</b> Latin→Cyrillic, <b>;en</b> send exactly as typed."),
+        "One-off prefixes work in any mode: <b>;ru</b> translate to Russian, <b>;pl</b> translate to Polish, <b>;tl</b> Latin→Cyrillic, <b>;en</b> send exactly as typed."),
       row("Alt+R cycles the sending mode", hotkey),
       row("Update automatically", autoUpdate,
         UPDATE_URL ? "Checks for a new version every 6 hours and installs it." : "Not connected to an update source yet."),
